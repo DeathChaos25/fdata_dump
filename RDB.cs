@@ -131,5 +131,8 @@ namespace fdata_dump
         {
             return RdbEntry.Read(reader);
         }
+
+        // Compression type lives in bits 20-23 of the entry flags
+        public static uint GetCompressionType(uint flags) => (flags >> 20) & 0xF;
     }
 }

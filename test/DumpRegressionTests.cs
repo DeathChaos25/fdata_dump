@@ -11,6 +11,8 @@ namespace fdata_dump.Tests
         [Theory]
         [InlineData("v1", FdataMode.FEThreeHopes)]
         [InlineData("v2", FdataMode.Default)]
+        [InlineData("v1", FdataMode.Default)] // no -v1; chunk format detected from IDRK flags
+        [InlineData("v2_samesize", FdataMode.Default)] // compressed entries where CompSize == FileSize
         public async Task Dump_Matches_ExpectedOutput(string variant, FdataMode mode)
         {
             string repoRoot = FindRepoRoot();

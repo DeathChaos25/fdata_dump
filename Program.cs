@@ -30,6 +30,7 @@ namespace fdata_dump
 
         public static Dictionary<uint, string> TargetGroupingFolder = new Dictionary<uint, string>();
 
+
         public static KidsTypeInfoDb typeInfoDb;
 
         public static async Task Main(string[] args)
@@ -37,7 +38,7 @@ namespace fdata_dump
             Stopwatch timer = new Stopwatch();
             timer.Start();
 
-            Console.WriteLine("Koei Tecmo FData extractor\n");
+            Console.WriteLine($"Koei Tecmo FData extractor v{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3)}\n");
 
             if (args.Length == 0)
             {
@@ -292,62 +293,17 @@ namespace fdata_dump
                         Directory.CreateDirectory(fullName);
                         string outputPath = Path.Combine(fullName, fname);
 
-                        if (File.Exists(outputPath))
-                        {
-                            entry.FileSize = 0;
-                            // if (Log) Console.WriteLine($"Skipping FData file {Path.GetFileName(filePath)} target file {fname}");
-                        }
-                        else
+                        if (!File.Exists(outputPath))
                         {
                             if (Log) Console.WriteLine($"Extracting FData file {Path.GetFileName(filePath)} target file {fname}");
-                        }
 
-                        if (entry.CompSize == entry.FileSize)
-                        {
-                            byte[] decompressedData = reader.ReadBytes((int)entry.FileSize);
-                            using (FileStream output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                            try
                             {
-                                output.Write(decompressedData);
+                                WriteOutputFile(outputPath, output => ExtractEntryData(reader, entry, output, fname));
                             }
-                            if (DEBUG) Console.WriteLine($"File {fname} is not compressed; skipping decompression step");
-                        }
-                        else
-                        {
-                            while (entry.FileSize > 0)
+                            catch (Exception ex)
                             {
-                                uint zsize;
-                                if (Mode == FdataMode.FEThreeHopes)
-                                {
-                                    zsize = reader.ReadUInt32();
-                                    if (DEBUG) Console.WriteLine($"zsize 0x{zsize:X} at 0x{reader.BaseStream.Position - 4:X}");
-                                }
-                                else
-                                {
-                                    zsize = reader.ReadUInt16();
-                                    if (DEBUG) Console.WriteLine($"zsize 0x{zsize:X} at 0x{reader.BaseStream.Position - 2:X}");
-                                    reader.ReadInt64(); // junk padding
-                                }
-
-                                byte[] compressedData;
-                                byte[] decompressedData;
-
-                                if (entry.FileSize > 16384)
-                                {
-                                    compressedData = reader.ReadBytes((int)zsize);
-                                    decompressedData = DecompressStream(compressedData, 16384);
-                                    entry.FileSize -= 16384;
-                                }
-                                else
-                                {
-                                    compressedData = reader.ReadBytes((int)zsize);
-                                    decompressedData = DecompressStream(compressedData, (int)entry.FileSize);
-                                    entry.FileSize = 0;
-                                }
-
-                                using (FileStream output = new FileStream(outputPath, FileMode.Append, FileAccess.Write, FileShare.None))
-                                {
-                                    output.Write(decompressedData);
-                                }
+                                Console.WriteLine($"Error extracting {fname} from {Path.GetFileName(filePath)}: {ex.Message}");
                             }
                         }
                         if (DEBUG) Console.WriteLine($"RDB Data end at 0x{reader.BaseStream.Position:X}");
@@ -365,6 +321,85 @@ namespace fdata_dump
             catch (Exception ex)
             {
                 Console.WriteLine("Error reading file: " + filePath + ": " + ex.Message);
+            }
+        }
+
+        static void ExtractEntryData(BinaryReader reader, RDB.RdbEntry entry, Stream output, string fname)
+        {
+            // Compression type comes from the entry flags; compressed entries can have CompSize == FileSize
+            uint flags = entry.Flags.Value;
+            uint compressionType = RDB.GetCompressionType(flags);
+
+            bool compressed;
+            bool v1Chunks;
+
+            if (compressionType != 0)
+            {
+                if (compressionType != 1 && compressionType != 4)
+                    throw new NotSupportedException($"unsupported compression type {compressionType} (flags 0x{flags:X8})");
+                compressed = true;
+                v1Chunks = compressionType == 1;
+            }
+            else
+            {
+                // no compression flag; legacy size check in case a game doesn't set it
+                compressed = entry.CompSize != entry.FileSize;
+                v1Chunks = Mode == FdataMode.FEThreeHopes;
+            }
+
+            if (!compressed)
+            {
+                output.Write(reader.ReadBytes((int)entry.FileSize));
+                if (DEBUG) Console.WriteLine($"File {fname} is not compressed; skipping decompression step");
+                return;
+            }
+
+            ulong remaining = entry.FileSize;
+            while (remaining > 0)
+            {
+                uint zsize;
+                if (v1Chunks)
+                {
+                    zsize = reader.ReadUInt32();
+                    if (DEBUG) Console.WriteLine($"zsize 0x{zsize:X} at 0x{reader.BaseStream.Position - 4:X}");
+                }
+                else
+                {
+                    zsize = reader.ReadUInt16();
+                    if (DEBUG) Console.WriteLine($"zsize 0x{zsize:X} at 0x{reader.BaseStream.Position - 2:X}");
+                    reader.ReadInt64(); // junk padding
+                }
+
+                int chunkSize = remaining > 16384 ? 16384 : (int)remaining;
+                byte[] compressedData = reader.ReadBytes((int)zsize);
+                output.Write(DecompressStream(compressedData, chunkSize));
+                remaining -= (ulong)chunkSize;
+            }
+        }
+
+        // Write to a temp file and rename once complete, so interrupted runs don't leave partial files behind
+        static void WriteOutputFile(string outputPath, Action<Stream> writeContent)
+        {
+            string tmpPath = Path.Combine(Path.GetDirectoryName(outputPath)!,
+                                          Path.GetFileName(outputPath).Replace('.', '_') + ".tmp");
+            try
+            {
+                using (FileStream output = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    writeContent(output);
+                }
+
+                try
+                {
+                    File.Move(tmpPath, outputPath);
+                }
+                catch (IOException) when (File.Exists(outputPath))
+                {
+                }
+            }
+            finally
+            {
+                try { File.Delete(tmpPath); } catch { /* best effort */ }
             }
         }
 
@@ -504,19 +539,11 @@ namespace fdata_dump
 
                     int bytesToSkip = 0x38;
 
-                    using (FileStream outputFileStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write))
-                    using (BinaryWriter writer = new BinaryWriter(outputFileStream))
+                    WriteOutputFile(outputPath, output =>
                     {
                         reader.BaseStream.Seek(bytesToSkip, SeekOrigin.Begin);
-
-                        // Read and write the remaining bytes
-                        byte[] buffer = new byte[4096]; // Buffer size for reading/writing
-                        int bytesRead;
-                        while ((bytesRead = reader.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            writer.Write(buffer, 0, bytesRead);
-                        }
-                    }
+                        reader.BaseStream.CopyTo(output);
+                    });
 
                     if (Log) Console.WriteLine($"Finished processing .file file {Path.GetFileName(filePath)}");
                 }
