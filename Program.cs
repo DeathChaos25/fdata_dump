@@ -93,6 +93,10 @@ namespace fdata_dump
             await RunAsync(args[0], isV1 ? FdataMode.FEThreeHopes : FdataMode.Default);
 
             timer.Stop();
+            // drop keys typed during the dump so a stray keypress doesn't close the window
+            if (!Console.IsInputRedirected)
+                while (Console.KeyAvailable) Console.ReadKey(true);
+
             Console.WriteLine($"\nDone! Time elapsed: {timer.Elapsed}\nPress any key to exit...");
             Console.ReadKey();
         }
@@ -182,9 +186,6 @@ namespace fdata_dump
             string priority_list = Path.Combine(AppContext.BaseDirectory, "priority.txt");
             List<string> priorityList = File.ReadAllLines(priority_list).ToList();
 
-            string debug_list = Path.Combine(AppContext.BaseDirectory, "debug.txt");
-            List<string> debugList = File.ReadAllLines(debug_list).ToList();
-
             string objdb_list = Path.Combine(AppContext.BaseDirectory, "objdb.txt");
             List<string> objdbList = File.ReadAllLines(objdb_list).ToList();
 
@@ -200,15 +201,19 @@ namespace fdata_dump
                 .Where(filePath => priorityList.Contains(Path.GetFileName(filePath)))
                 .ToList();
 
-            var debugFiles = filePaths
-                .Where(filePath => debugList.Contains(Path.GetFileName(filePath)))
-                .ToList();
-
-            // Process .name files first
-            Console.WriteLine("Attempting to find and process .name files...");
             if (mode == FdataMode.FEThreeHopes) Console.WriteLine("-v1 set: Three Hopes / Nioh 3 format is used as a fallback when a file's format can't be detected.");
-            foreach (string filePath in debugFiles)
+
+            // Process .name files first; the fdata holding them are found by scanning entry headers
+            Console.WriteLine($"Scanning {filePaths.Length} fdata for name files...");
+            bool[] hasNames = await Task.WhenAll(filePaths.Select(filePath => Task.Run(() => ContainsNameDatabase(filePath))));
+            var nameFdataFiles = filePaths.Where((filePath, i) => hasNames[i]).ToList();
+            Console.WriteLine(nameFdataFiles.Count > 0
+                ? $"Found {nameFdataFiles.Count} fdata containing name files"
+                : "No name files found; only built-in filenames will be used");
+
+            foreach (string filePath in nameFdataFiles)
             {
+                Console.WriteLine($"Processing {Path.GetRelativePath(inPath, filePath)} (contains name files)");
                 tasks.Add(Task.Run(() => ProcessFileAsync(filePath)));
             }
 
@@ -227,6 +232,7 @@ namespace fdata_dump
             }
 
             List<RDB_Names>[] results = await Task.WhenAll(tasks_);
+            int knownBefore = NameByHash.Count;
 
             List<RDB_Names> typeinfoNameList = new List<RDB_Names>();
 
@@ -252,7 +258,11 @@ namespace fdata_dump
                 File.WriteAllLines(outputFileName, OutputFileList.Distinct());
             }
 
-            RenameExtractedFiles();
+            if (namePaths.Length > 0)
+                Console.WriteLine($"Gathered {namePaths.Length} name files with {NameByHash.Count - knownBefore} new filenames");
+
+            int renamed = RenameExtractedFiles();
+            if (renamed > 0) Console.WriteLine($"Renamed {renamed} files extracted during the name pass");
 
             Console.WriteLine($"\nFinished Processing .name files");
 
@@ -359,6 +369,36 @@ namespace fdata_dump
             string? locale = relDir.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 .LastOrDefault(part => LocaleFolder.IsMatch(part));
             return locale != null ? Path.Combine(outRoot, locale) : outRoot;
+        }
+
+        const uint NameDatabaseTypeKtid = 0xBF6B52C7; // TypeInfo::Resource::System::NameDatabaseFile
+        const ulong IdrkMagic = 0x303030304B524449; // "IDRK0000"
+
+        // Reads only the IDRK headers, so it's cheap even on huge fdata
+        static bool ContainsNameDatabase(string filePath)
+        {
+            try
+            {
+                using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.RandomAccess);
+                using var reader = new BinaryReader(stream);
+                long pos = 0x10;
+                while (pos + 0x30 <= stream.Length)
+                {
+                    stream.Position = pos;
+                    if (reader.ReadUInt64() != IdrkMagic) return false;
+                    ulong entrySize = reader.ReadUInt64();
+                    stream.Position = pos + 0x28;
+                    if (reader.ReadUInt32() == NameDatabaseTypeKtid) return true;
+                    if (entrySize == 0) return false;
+                    pos += (long)entrySize;
+                    pos += (0x10 - pos % 0x10) % 0x10;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"Error scanning {filePath} for .name files: {ex.Message}");
+            }
+            return false;
         }
 
         public static async Task ProcessFileAsync(string filePath)
@@ -720,10 +760,11 @@ namespace fdata_dump
         }
 
         // Files dumped before the .name pass (the debug fdata) still have hash names; rename any that are now known
-        static void RenameExtractedFiles()
+        static int RenameExtractedFiles()
         {
             string outDir = Path.Combine(inPath, "fdata_out");
-            if (!Directory.Exists(outDir)) return;
+            if (!Directory.Exists(outDir)) return 0;
+            int renamed = 0;
 
             foreach (string filePath in Directory.GetFiles(outDir, "*", SearchOption.AllDirectories))
             {
@@ -735,7 +776,9 @@ namespace fdata_dump
                     File.Delete(filePath); // re-extracted on a resumed run; the named copy already exists
                 else
                     File.Move(filePath, target);
+                renamed++;
             }
+            return renamed;
         }
 
         public static string getPredefinedName( string filename )

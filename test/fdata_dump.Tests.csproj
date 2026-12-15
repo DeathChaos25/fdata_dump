@@ -18,7 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\rdb_common.csv;..\rdb_extensions.csv;..\priority.txt;..\debug.txt;..\objdb.txt;..\kidstypeinfodb.yml">
+    <None Include="..\rdb_common.csv;..\rdb_extensions.csv;..\priority.txt;..\objdb.txt;..\kidstypeinfodb.yml">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>%(Filename)%(Extension)</Link>
     </None>

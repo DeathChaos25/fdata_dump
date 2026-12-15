@@ -15,7 +15,7 @@ Currently Confirmed working games:
   - Rise of the Ronin
   - Atelier Yumia
   - FATAL FRAME II: Crimson Butterfly REMAKE
-  - Attack on Titan 3 (demo, filenames supported)
+  - Attack on Titan 3 (filenames supported)
   - Fire Emblem Warriors: Three Hopes
   - Nioh 3
 
@@ -31,7 +31,7 @@ The fdata format (including the variant used by Three Hopes / Nioh 3) is detecte
 # Filename Support
 
 Some games (like Atelier Yumia's Demo) will "accidentally" leave behind some debug .fdata files, these contain .name files which give "hints" we can then use to derive *some* filenames from the files.
-IF These debug fdata are found in the files, the program will attempt to process them and derive some filenames from them wherever possible.
+The tool finds these on its own (it checks every fdata for .name files before dumping), so you can also just drop extra name fdata into the folder and they'll be picked up.
 
 Newer games (like Attack on Titan 3) go even further and store the exact original names in their .name files, so for those pretty much everything gets a proper name. Some of these names have two parts in fullwidth brackets, like `BSV322_046］［BattleSystem_Dialogue.g1frani`, that's just how the game names them (your console might show them as `][`).
 
@@ -57,7 +57,7 @@ Unlike RDB games, FData games do not have traditional file groupings, to this en
 # Pre-Processing before a dump
 
 The program will do a few pre-processing passes before dumping your files to ensure the best possible outcome during the dump process, these are:
-- The program will scan for known debug fdata files
+- The program will scan every fdata for .name files (a quick check that only reads the file headers)
 - If found, these fdata files will be processed first in isolation
 - Once processed, the program will look for all .name files that were dumped from these fdata
 - These name files will then be processed to derive as many filenames as possible from them, once finished, the program will output a filelist-fdata-rdb.csv file with all derived filenames
