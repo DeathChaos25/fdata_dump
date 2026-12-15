@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Text;
 using CsvHelper;
 using static fdata_dump.RDB_NameHash;
@@ -16,7 +18,7 @@ namespace fdata_dump
 
     public class Program
     {
-        public static List<RDB_Names> GlobalNameList = new List<RDB_Names>();
+        public static Dictionary<string, string> NameByHash = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // hash -> filename
         public static List<RDB_HashMap> ExtensionsDictionary = new List<RDB_HashMap>();
 
         public static List<string> OutputFileList = new List<string>();
@@ -33,18 +35,29 @@ namespace fdata_dump
 
         public static KidsTypeInfoDb typeInfoDb;
 
+        public static ConcurrentQueue<string> Errors = new ConcurrentQueue<string>();
+
+        static string VersionString => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "?";
+
+        // Prints an error and keeps it for error.txt
+        public static void LogError(string message)
+        {
+            Console.WriteLine(message);
+            Errors.Enqueue(message);
+        }
+
         public static async Task Main(string[] args)
         {
             Stopwatch timer = new Stopwatch();
             timer.Start();
 
-            Console.WriteLine($"Koei Tecmo FData extractor v{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3)}\n");
+            Console.WriteLine($"Koei Tecmo FData extractor v{VersionString}\n");
 
             if (args.Length == 0)
             {
                 Console.WriteLine("Usage: drag and drop the folder where the .fdata files are located (subfolders are checked).");
                 Console.WriteLine("Optional arguments:");
-                Console.WriteLine("  -v1 (or -fe) : Enable v1 dumping mode (for FEW: Three Hopes and Nioh 3 compatibility).");
+                Console.WriteLine("  -v1 (or -fe) : Fallback to the FEW: Three Hopes / Nioh 3 format (normally detected automatically).");
                 Console.WriteLine("  -l           : Disable (most) logging.");
                 Console.WriteLine("\nPress any key to exit...");
                 Console.ReadKey();
@@ -86,12 +99,82 @@ namespace fdata_dump
 
         public static async Task RunAsync(string inputPath, FdataMode mode)
         {
+            Errors.Clear();
+            inPath = inputPath;
+            try
+            {
+                DeleteStaleTempFiles();
+                await RunPassesAsync(inputPath, mode);
+            }
+            catch (Exception ex)
+            {
+                LogError($"Fatal error: {ex}");
+            }
+            finally
+            {
+                WriteRunSummary(mode);
+            }
+        }
+
+        // Prints how many output files got a real name and writes fdata_out/error.txt when anything failed
+        static void WriteRunSummary(FdataMode mode)
+        {
+            string outDir = Path.Combine(inPath, "fdata_out");
+            string errorPath = Path.Combine(outDir, "error.txt");
+            string filelistPath = Path.Combine(outDir, "filelist-fdata-rdb.csv");
+
+            if (Directory.Exists(outDir))
+            {
+                int total = 0, named = 0;
+                foreach (string filePath in Directory.EnumerateFiles(outDir, "*", SearchOption.AllDirectories))
+                {
+                    if (filePath == errorPath || filePath == filelistPath) continue;
+                    total++;
+                    if (!IsHashName(Path.GetFileNameWithoutExtension(filePath))) named++;
+                }
+                Console.WriteLine($"\n{named}/{total} files renamed");
+            }
+
+            try
+            {
+                if (Errors.IsEmpty)
+                {
+                    if (File.Exists(errorPath)) File.Delete(errorPath); // stale from an earlier run
+                    return;
+                }
+
+                Directory.CreateDirectory(outDir);
+                var lines = new List<string>
+                {
+                    $"Koei Tecmo FData extractor v{VersionString}",
+                    $"Date: {DateTime.Now:yyyy-MM-dd HH:mm:ss}",
+                    $"Input: {inPath}",
+                    $"Mode: {mode}",
+                    $"Errors: {Errors.Count}",
+                    ""
+                };
+                lines.AddRange(Errors);
+                File.WriteAllLines(errorPath, lines);
+                Console.WriteLine($"{Errors.Count} error(s) logged to {errorPath}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Could not write {errorPath}: {ex.Message}");
+            }
+        }
+
+        static bool IsHashName(string name) => name.Length == 8 && name.All(Uri.IsHexDigit);
+
+        static async Task RunPassesAsync(string inputPath, FdataMode mode)
+        {
             Mode = mode;
             OutputFileList.Clear();
             TargetGroupingFolder.Clear();
 
             string csv_path = Path.Combine(AppContext.BaseDirectory, "rdb_common.csv"); // get names csv from app folder
-            GlobalNameList = ProcessRDBCSV(csv_path);
+            NameByHash.Clear();
+            foreach (var entry in ProcessRDBCSV(csv_path))
+                NameByHash[entry.Hash] = entry.Name;
 
             string csv_ext_path = Path.Combine(AppContext.BaseDirectory, "rdb_extensions.csv"); // get extension dictionary csv from app folder
             ExtensionsDictionary = ProcessExtensionsCSV(csv_ext_path);
@@ -123,7 +206,7 @@ namespace fdata_dump
 
             // Process .name files first
             Console.WriteLine("Attempting to find and process .name files...");
-            if (mode == FdataMode.FEThreeHopes) Console.WriteLine("v1 mode enabled (FEW: Three Hopes / Nioh 3 compatibility).");
+            if (mode == FdataMode.FEThreeHopes) Console.WriteLine("-v1 set: Three Hopes / Nioh 3 format is used as a fallback when a file's format can't be detected.");
             foreach (string filePath in debugFiles)
             {
                 tasks.Add(Task.Run(() => ProcessFileAsync(filePath)));
@@ -159,14 +242,17 @@ namespace fdata_dump
 
             foreach (var type_info_string in typeinfoNameList)
             {
-                GetNameHashesFromTypeInfo(type_info_string.Name, type_info_string.Hash);
+                AddNamesFromDotName(type_info_string.Name, type_info_string.Hash);
             }
 
             if (OutputFileList.Count > 0)
             {
+                Directory.CreateDirectory(Path.Combine(inPath, "fdata_out"));
                 string outputFileName = Path.Combine(inPath, "fdata_out", "filelist-fdata-rdb.csv");
-                File.WriteAllLines(outputFileName, OutputFileList);
+                File.WriteAllLines(outputFileName, OutputFileList.Distinct());
             }
+
+            RenameExtractedFiles();
 
             Console.WriteLine($"\nFinished Processing .name files");
 
@@ -257,13 +343,27 @@ namespace fdata_dump
             }
             catch (Exception ex)
             {
-                Console.WriteLine("Error reading file: " + filePath + ": " + ex.Message);
+                LogError("Error reading file: " + filePath + ": " + ex.Message);
             }
         }
 
 
+        static readonly Regex LocaleFolder = new Regex("^[a-z]{2}[A-Z]{2}$");
+
+        // fdata in a locale folder (e.g. enUS/0xd4e2f726.fdata) share file ktids with the other locales,
+        // so their output goes to fdata_out/<locale>/ to keep every language's version
+        static string GetOutputRoot(string fdataPath)
+        {
+            string outRoot = Path.Combine(inPath, "fdata_out");
+            string relDir = Path.GetRelativePath(inPath, Path.GetDirectoryName(fdataPath)!);
+            string? locale = relDir.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .LastOrDefault(part => LocaleFolder.IsMatch(part));
+            return locale != null ? Path.Combine(outRoot, locale) : outRoot;
+        }
+
         public static async Task ProcessFileAsync(string filePath)
         {
+            string outRoot = GetOutputRoot(filePath);
             try
             {
                 using (BinaryReader reader = new BinaryReader(File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
@@ -289,7 +389,7 @@ namespace fdata_dump
 
                         string groupFolder = "System";
 
-                        string fullName = Path.Combine(inPath, "fdata_out", GetTargetGroupingFolder(entry.FileKtid, entry.TypeInfoKtid), ext);
+                        string fullName = Path.Combine(outRoot, GetTargetGroupingFolder(entry.FileKtid, entry.TypeInfoKtid), ext);
                         Directory.CreateDirectory(fullName);
                         string outputPath = Path.Combine(fullName, fname);
 
@@ -303,7 +403,7 @@ namespace fdata_dump
                             }
                             catch (Exception ex)
                             {
-                                Console.WriteLine($"Error extracting {fname} from {Path.GetFileName(filePath)}: {ex.Message}");
+                                LogError($"Error extracting {fname} from {filePath}: {ex.Message}");
                             }
                         }
                         if (DEBUG) Console.WriteLine($"RDB Data end at 0x{reader.BaseStream.Position:X}");
@@ -320,7 +420,7 @@ namespace fdata_dump
             }
             catch (Exception ex)
             {
-                Console.WriteLine("Error reading file: " + filePath + ": " + ex.Message);
+                LogError("Error reading file: " + filePath + ": " + ex.Message);
             }
         }
 
@@ -349,7 +449,7 @@ namespace fdata_dump
 
             if (!compressed)
             {
-                output.Write(reader.ReadBytes((int)entry.FileSize));
+                output.Write(ReadExactly(reader, (int)entry.FileSize));
                 if (DEBUG) Console.WriteLine($"File {fname} is not compressed; skipping decompression step");
                 return;
             }
@@ -371,17 +471,42 @@ namespace fdata_dump
                 }
 
                 int chunkSize = remaining > 16384 ? 16384 : (int)remaining;
-                byte[] compressedData = reader.ReadBytes((int)zsize);
-                output.Write(DecompressStream(compressedData, chunkSize));
+                byte[] decompressed = DecompressStream(ReadExactly(reader, (int)zsize), chunkSize);
+                if (decompressed.Length != chunkSize)
+                    throw new InvalidDataException($"chunk decompressed to {decompressed.Length} bytes, expected {chunkSize}");
+                output.Write(decompressed);
                 remaining -= (ulong)chunkSize;
             }
         }
 
+        // BinaryReader.ReadBytes silently returns fewer bytes at end of stream; a short read means truncated input
+        static byte[] ReadExactly(BinaryReader reader, int count)
+        {
+            byte[] data = reader.ReadBytes(count);
+            if (data.Length != count)
+                throw new EndOfStreamException($"fdata ends early: needed {count} bytes, got {data.Length}");
+            return data;
+        }
+
         // Write to a temp file and rename once complete, so interrupted runs don't leave partial files behind
+        const string TempSuffix = ".fdtmp";
+
+        // Removes temp files left behind by a killed run
+        static void DeleteStaleTempFiles()
+        {
+            string outDir = Path.Combine(inPath, "fdata_out");
+            if (!Directory.Exists(outDir)) return;
+            foreach (string tmp in Directory.EnumerateFiles(outDir, "*" + TempSuffix, SearchOption.AllDirectories))
+            {
+                try { File.Delete(tmp); } catch { /* best effort */ }
+            }
+        }
+
         static void WriteOutputFile(string outputPath, Action<Stream> writeContent)
         {
+            // unique per write: the same file can be extracted concurrently from more than one fdata
             string tmpPath = Path.Combine(Path.GetDirectoryName(outputPath)!,
-                                          Path.GetFileName(outputPath).Replace('.', '_') + ".tmp");
+                                          $"{Path.GetFileName(outputPath).Replace('.', '_')}_{Guid.NewGuid():N}{TempSuffix}");
             try
             {
                 using (FileStream output = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -456,7 +581,6 @@ namespace fdata_dump
                         reader.BaseStream.Position = IRNKOffset + pointers[0];
                         if (DEBUG) Console.WriteLine($"First String at at 0x{reader.BaseStream.Position:X}");
                         string targetName = ReadNullTerminatedString(reader);
-                        targetName = RemoveHashSuffixPrefix(targetName);
 
                         reader.BaseStream.Position = IRNKOffset + pointers[1];
                         if (DEBUG) Console.WriteLine($"Second String at at 0x{reader.BaseStream.Position:X}");
@@ -475,7 +599,7 @@ namespace fdata_dump
             }
             catch (Exception ex)
             {
-                Console.WriteLine("Error reading file: " + filePath + ": " + ex.Message);
+                LogError("Error reading file: " + filePath + ": " + ex.Message);
             }
 
             return fileResults;
@@ -506,7 +630,7 @@ namespace fdata_dump
 
                     if (magic != 0x303030304B524449)
                     {
-                        Console.WriteLine($"Invalid Magic, not IDRK, found 0x{magic:X16}");
+                        LogError($"Error reading file: {filePath}: invalid magic, not IDRK, found 0x{magic:X16}");
                         return;
                     }
 
@@ -550,7 +674,7 @@ namespace fdata_dump
             }
             catch (Exception ex)
             {
-                Console.WriteLine("Error reading file: " + filePath + ": " + ex.Message);
+                LogError("Error reading file: " + filePath + ": " + ex.Message);
             }
         }
 
@@ -595,17 +719,64 @@ namespace fdata_dump
             }
         }
 
+        // Files dumped before the .name pass (the debug fdata) still have hash names; rename any that are now known
+        static void RenameExtractedFiles()
+        {
+            string outDir = Path.Combine(inPath, "fdata_out");
+            if (!Directory.Exists(outDir)) return;
+
+            foreach (string filePath in Directory.GetFiles(outDir, "*", SearchOption.AllDirectories))
+            {
+                string hash = Path.GetFileNameWithoutExtension(filePath);
+                if (hash.Length != 8 || !NameByHash.TryGetValue(hash, out string? name)) continue;
+
+                string target = Path.Combine(Path.GetDirectoryName(filePath)!, name);
+                if (File.Exists(target))
+                    File.Delete(filePath); // re-extracted on a resumed run; the named copy already exists
+                else
+                    File.Move(filePath, target);
+            }
+        }
+
         public static string getPredefinedName( string filename )
         {
-            foreach (RDB_Names nameEntry in GlobalNameList)
+            return NameByHash.TryGetValue(Path.GetFileNameWithoutExtension(filename), out string? name) ? name : filename;
+        }
+
+        // TypeInfo::Resource::* entries (e.g. AOT3) store the exact string the file ktid is hashed from:
+        // "R_<EXT>［name］" or a plain filename like "foo.kidsobjdb". TypeInfo::Object::* entries (older games)
+        // store a bare name whose type implies the extensions.
+        public static void AddNamesFromDotName(string rawName, string typeInfoType)
+        {
+            if (typeInfoType.StartsWith("TypeInfo::Resource::"))
             {
-                if (Path.GetFileNameWithoutExtension(filename).ToLower() == $"{nameEntry.Hash}".ToLower())
+                string open = "［", close = "］";
+                int openIndex = rawName.IndexOf(open);
+                string hash = HashString(rawName);
+                string baseName, ext;
+
+                if (rawName.StartsWith("R_") && openIndex > 2 && rawName.EndsWith(close))
                 {
-                    //Console.WriteLine($"RDB File {filename} matched to name {nameEntry.Name}");
-                    filename = nameEntry.Name;
+                    ext = rawName.Substring(2, openIndex - 2).ToLower();
+                    baseName = rawName.Substring(openIndex + open.Length, rawName.Length - openIndex - open.Length - close.Length);
                 }
+                else
+                {
+                    ext = Path.GetExtension(rawName).TrimStart('.');
+                    baseName = Path.GetFileNameWithoutExtension(rawName);
+                }
+
+                foreach (char c in Path.GetInvalidFileNameChars())
+                    baseName = baseName.Replace(c, '_');
+
+                NameByHash[hash] = ext.Length > 0 ? $"{baseName}.{ext}" : baseName;
+                OutputFileList.Add($"{ext},{hash},{baseName}");
+                return;
             }
-            return filename;
+
+            if (!typeInfoType.StartsWith("TypeInfo::Object::")) return; // render/task graph nodes, not files
+
+            GetNameHashesFromTypeInfo(RemoveHashSuffixPrefix(rawName), typeInfoType);
         }
 
         public static void GetNameHashesFromTypeInfo(string fileName, string typeInfoType)
@@ -615,52 +786,52 @@ namespace fdata_dump
             if (typeInfoType == "TypeInfo::Object::3D::Displayset::Model")
             {
                 targetName = $"{fileName}.g1m";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"g1m,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.ktid";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"ktid,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.mtl";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"mtl,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.grp";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"grp,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.oid";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"oid,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.oidex";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"oidex,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.swg";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"swg,{Hash(targetName)},{fileName}");
                 
                 targetName = $"{fileName}.rigbin";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"rigbin,{Hash(targetName)},{fileName}");
 
             }
             else if (typeInfoType == "TypeInfo::Object::DopeSheet::Sound")
             {
                 targetName = $"{fileName}.srsa";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"srsa,{Hash(targetName)},{fileName}");
 
                 targetName = $"{fileName}.srst";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"srst,{Hash(targetName)},{fileName}");
             }
             else if (typeInfoType == "TypeInfo::Object::Animation::Data::Model::G1A")
             {
                 targetName = $"{fileName}.g1a";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"g1a,{Hash(targetName)},{fileName}");
             }
             else if (typeInfoType == "TypeInfo::Object::Render::Texture::Static")
@@ -668,13 +839,13 @@ namespace fdata_dump
                 string truncatedString = fileName.IndexOf("MPR") != -1 ? fileName.Substring(fileName.IndexOf("MPR")) : fileName;
 
                 targetName = $"{fileName}.g1t";
-                GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                NameByHash[Hash(targetName)] = targetName;
                 OutputFileList.Add($"g1t,{Hash(targetName)},{fileName}");
 
                 if (fileName.Contains("MPR"))
                 {
                     targetName = $"{truncatedString}.g1t";
-                    GlobalNameList.Add(new RDB_Names { Hash = Hash(targetName), Name = targetName });
+                    NameByHash[Hash(targetName)] = targetName;
                     OutputFileList.Add($"g1t,{Hash(targetName)},{truncatedString}");
                 }
             }

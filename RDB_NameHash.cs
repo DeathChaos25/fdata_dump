@@ -20,7 +20,15 @@ namespace fdata_dump
             byte HASH_KEY = 0x1F;
             // R_<ext><prefix><fileName><suffix>
             byte[] hash = Encoding.UTF8.GetBytes(ext).Concat(HASH_PREFIX).Concat(Encoding.UTF8.GetBytes(fileName)).Concat(HASH_SUFFIX).ToArray();
+            return HashBytes(hash);
+        }
 
+        // Hashes a complete name string as-is, e.g. "R_G1A［MT1104_Titan_Gorilla_5800］" from a .name file
+        public static string HashString(string fullName) => HashBytes(Encoding.UTF8.GetBytes(fullName));
+
+        private static string HashBytes(byte[] hash)
+        {
+            byte HASH_KEY = 0x1F;
             int iv = hash[0] * HASH_KEY;
             int key = HASH_KEY;
             byte[] text = SliceArray(hash, 1, hash.Length);

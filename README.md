@@ -5,7 +5,8 @@ This is a tool used to extract/dump files from Koei Tecmo games fdata archive fo
 Usage: Drag and Drop the folder containing all the fdata files into the tool's exe (common folder names include "Motor", "fdata_package" and so on), and it will start the extraction process, please note that depending on the game/your HDD speeds this process can take up anywhere up to 2-3 hours on big games and slow HDDs!  
 
 This program supports extracting in "sessions", before extracting a file, it will check if the output file does not already exist, meaning if a file has already been extracted, the program will skip the extraction process on that file and move on, meaning you can dump your fdata files in "sessions" that you can interrupt until you get all the files dumped.
-  
+Files are only saved once they're fully extracted, so closing the tool halfway through (or a power cut) won't leave broken half-written files behind, the next run just picks up where it left off.
+
 
 Currently Confirmed working games:
   - Fate/Samurai Remnant
@@ -14,15 +15,16 @@ Currently Confirmed working games:
   - Rise of the Ronin
   - Atelier Yumia
   - FATAL FRAME II: Crimson Butterfly REMAKE
-  - 
-  - Fire Emblem Warriors: Three Hopes (use -v1 argument in command line)
-  - Nioh 3 (use -v1 argument in command line)
-  
-  
-  
+  - Attack on Titan 3 (demo, filenames supported)
+  - Fire Emblem Warriors: Three Hopes
+  - Nioh 3
+
+The fdata format (including the variant used by Three Hopes / Nioh 3) is detected automatically, so no extra arguments are needed.
+
+
 # Optional Command Line arguments
 - First argument is always expected to be the input path, this cannot be anywhere else
-- (Optional) -v1 -> toggles FEW Three Hopes and Nioh 3 dumping compatibility mode
+- (Optional) -v1 -> uses the FEW Three Hopes / Nioh 3 format as a fallback for files whose format can't be detected. You normally won't need this since the format is detected automatically
 - (Optional) -l (this is a lowercase L) -> disables (most) logging output from the dumping process, leaving only the start and end messages (may help speed up dumping if your PC isn't too powerful)
 
 
@@ -31,6 +33,20 @@ Currently Confirmed working games:
 Some games (like Atelier Yumia's Demo) will "accidentally" leave behind some debug .fdata files, these contain .name files which give "hints" we can then use to derive *some* filenames from the files.
 IF These debug fdata are found in the files, the program will attempt to process them and derive some filenames from them wherever possible.
 
+Newer games (like Attack on Titan 3) go even further and store the exact original names in their .name files, so for those pretty much everything gets a proper name. Some of these names have two parts in fullwidth brackets, like `BSV322_046］［BattleSystem_Dialogue.g1frani`, that's just how the game names them (your console might show them as `][`).
+
+
+
+# Language folders
+
+Some games keep localized files in language folders (enUS, jaJP, deDE and so on), and each language has its own version of the same files. fdata found inside a language folder gets dumped into a matching output folder, e.g. `fdata_out/enUS/`, so you get every language's version instead of just one.
+
+
+# After a dump
+
+When the dump finishes you'll see how many files ended up with real names instead of hashes (something like `1234/1250 files renamed`).
+
+If anything went wrong along the way (a damaged fdata, a file that couldn't be extracted, etc.) the errors are collected in `fdata_out/error.txt`. If you're reporting a problem, attaching that file helps a ton, it includes the tool version and the settings you ran with.
 
 
 # File grouping

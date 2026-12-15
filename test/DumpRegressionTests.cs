@@ -13,6 +13,7 @@ namespace fdata_dump.Tests
         [InlineData("v2", FdataMode.Default)]
         [InlineData("v1", FdataMode.Default)] // no -v1; chunk format detected from IDRK flags
         [InlineData("v2_samesize", FdataMode.Default)] // compressed entries where CompSize == FileSize
+        [InlineData("v2_locale", FdataMode.Default)] // fdata in enUS/ and jaJP/ dump to fdata_out/<locale>/
         public async Task Dump_Matches_ExpectedOutput(string variant, FdataMode mode)
         {
             string repoRoot = FindRepoRoot();
